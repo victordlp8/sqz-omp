@@ -1,52 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { compressBashToolResult, EpochTracker } from "./bash-compressor.js";
-import { injectSqzSystemGuide } from "./prompt-guide.js";
-import { loadPluginSettings, type SqzOmpSettings } from "./settings.js";
-import {
-	doctorWithSqz,
-	expandWithSqz,
-	gainWithSqz,
-	recallWithSqz,
-	resolveSqzBinary,
-	runSqz,
-	statsWithSqz,
-	type ResolvedSqzBinary,
-	type SqzRunner,
-} from "./sqz-cli.js";
-
-const SESSION_STATE_ENTRY_TYPE = "sqz-omp-state";
-
-interface PersistedSessionState {
-	enabled: boolean;
-}
-
-export interface SqzExtensionDeps {
-	runner: SqzRunner;
-	loadSettings: (cwd: string) => SqzOmpSettings;
-	resolveBinary: (settings: SqzOmpSettings) => ResolvedSqzBinary;
-}
-
-function defaultDeps(): SqzExtensionDeps {
-	return {
-		runner: runSqz,
-		loadSettings: cwd => loadPluginSettings({ cwd }),
-		resolveBinary: settings => resolveSqzBinary({ binaryPath: settings.binaryPath }),
-	};
-}
-
-function reconstructEnabledState(ctx: ExtensionContext): boolean {
-	let enabled = true;
-	const branch = ctx.sessionManager.getBranch();
-	for (const entry of branch) {
-		if (entry.type === "custom" && entry.customType === SESSION_STATE_ENTRY_TYPE) {
-			const data = entry.data as Partial<PersistedSessionState> | undefined;
-			if (typeof data?.enabled === "boolean") {
-				enabled = data.enabled;
-			}
-		}
-	}
-	return enabled;
-}
+import { normalizeRefArg, SqzClient, type SqzClientOptions } from "./sqz-cli.js";
+import { SESSION_STATE_ENTRY_TYPE, SqzSession } from "./sqz-session.js";
 
 function splitCommandArgs(raw: string): string[] {
 	return raw
@@ -55,27 +9,28 @@ function splitCommandArgs(raw: string): string[] {
 		.filter(token => token.length > 0);
 }
 
-export default function sqzOmpExtension(pi: ExtensionAPI, overrides?: Partial<SqzExtensionDeps>): void {
-	const deps: SqzExtensionDeps = { ...defaultDeps(), ...overrides };
+function formatStatusLines(session: SqzSession): string[] {
+	const { enabled, binary, settings, epoch } = session.getStatus();
+	const lines = [
+		`sqz-omp status: ${enabled ? "on" : "off"}`,
+		`binary: ${binary.path ?? "missing"} (source: ${binary.source})`,
+		`settings: mode=${settings.mode}, abbrev=${settings.abbrev}, minBytes=${settings.minBytes}, minLines=${settings.minLines}`,
+		`epoch: ${epoch.bodies} bodies, ${epoch.refs} refs`,
+	];
+	if (binary.note) lines.push(`note: ${binary.note}`);
+	return lines;
+}
+
+export default function sqzOmpExtension(pi: ExtensionAPI, clientOverrides?: SqzClientOptions): void {
 	const z = pi.zod;
+	const sqz = new SqzClient(clientOverrides);
+	const session = new SqzSession(sqz);
 
 	pi.setLabel("sqz-omp");
 
-	let enabled = true;
-	let settings: SqzOmpSettings = deps.loadSettings(process.cwd());
-	let binary: ResolvedSqzBinary = deps.resolveBinary(settings);
-	let warnedMissing = false;
-	const epoch = new EpochTracker();
-
-	const refreshContextState = (ctx: ExtensionContext, options?: { resetEpoch?: boolean; notifyMissing?: boolean }) => {
-		settings = deps.loadSettings(ctx.cwd);
-		binary = deps.resolveBinary(settings);
-		enabled = reconstructEnabledState(ctx);
-		if (options?.resetEpoch) {
-			epoch.clear();
-		}
-		if (options?.notifyMissing && !binary.path && !warnedMissing && ctx.hasUI && ctx.agent.kind === "main") {
-			warnedMissing = true;
+	const syncContext = (ctx: ExtensionContext, options?: { resetEpoch?: boolean; checkMissingWarning?: boolean }) => {
+		const { shouldWarnMissing } = session.sync(ctx.sessionManager.getBranch(), ctx.cwd, options);
+		if (shouldWarnMissing && ctx.hasUI && ctx.agent.kind === "main") {
 			ctx.ui.notify(
 				"sqz binary not found — bash compression inactive. Install sqz or configure binaryPath, then run /sqz doctor.",
 				"warning",
@@ -83,52 +38,20 @@ export default function sqzOmpExtension(pi: ExtensionAPI, overrides?: Partial<Sq
 		}
 	};
 
-	pi.on("session_start", (_event, ctx) => {
-		refreshContextState(ctx, { resetEpoch: true, notifyMissing: true });
-	});
-
-	pi.on("session_switch", (_event, ctx) => {
-		refreshContextState(ctx, { resetEpoch: true });
-	});
-
-	pi.on("session_branch", (_event, ctx) => {
-		refreshContextState(ctx, { resetEpoch: true });
-	});
-
-	pi.on("session_tree", (_event, ctx) => {
-		refreshContextState(ctx, { resetEpoch: true });
-	});
-
-	pi.on("session_compact", () => {
-		epoch.clear();
-	});
-
-	pi.on("session_clear", () => {
-		epoch.clear();
-	});
+	pi.on("session_start", (_event, ctx) => syncContext(ctx, { resetEpoch: true, checkMissingWarning: true }));
+	pi.on("session_switch", (_event, ctx) => syncContext(ctx, { resetEpoch: true }));
+	pi.on("session_branch", (_event, ctx) => syncContext(ctx, { resetEpoch: true }));
+	pi.on("session_tree", (_event, ctx) => syncContext(ctx, { resetEpoch: true }));
+	pi.on("session_compact", () => session.resetEpoch());
+	pi.on("session_clear", () => session.resetEpoch());
 
 	pi.on("before_agent_start", event => {
 		const reason = "reason" in event && typeof event.reason === "string" ? event.reason : undefined;
-		if (reason === "revive") return;
-		if (!enabled || !binary.path) return;
-
-		return {
-			systemPrompt: injectSqzSystemGuide(event.systemPrompt),
-		};
+		const systemPrompt = session.prepareSystemPrompt(event.systemPrompt, reason);
+		return systemPrompt ? { systemPrompt } : undefined;
 	});
 
-	pi.on("tool_result", async (event, ctx) => {
-		if (event.toolName !== "bash") return;
-		if (!enabled || !binary.path) return;
-
-		return compressBashToolResult(event, {
-			binaryPath: binary.path,
-			cwd: ctx.cwd,
-			settings,
-			epoch,
-			runner: deps.runner,
-		});
-	});
+	pi.on("tool_result", (event, ctx) => session.compressToolResult(event, ctx.cwd));
 
 	pi.registerTool({
 		name: "sqz_expand",
@@ -141,47 +64,30 @@ export default function sqzOmpExtension(pi: ExtensionAPI, overrides?: Partial<Sq
 			ref: z.string().min(1).describe("Hash prefix (e.g. a1b2c3d4) or full §ref:HASH§ token"),
 		}),
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
-			if (!binary.path) {
+			if (!sqz.binary.path) {
 				return {
 					content: [{ type: "text", text: "sqz binary not found. Run /sqz doctor for diagnostics." }],
 					isError: true,
 				};
 			}
-			const ref =
-				typeof rawParams === "object" && rawParams !== null && "ref" in rawParams && typeof rawParams.ref === "string"
-					? rawParams.ref.trim()
-					: "";
+			const ref = String((rawParams as { ref?: unknown } | null)?.ref ?? "").trim();
 			if (!ref) {
-				return {
-					content: [{ type: "text", text: "Missing required parameter: ref." }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: "Missing required parameter: ref." }], isError: true };
 			}
 
-			const result = await expandWithSqz(deps.runner, binary.path, ref, ctx.cwd, signal);
+			const result = await sqz.run(["expand", normalizeRefArg(ref)], { cwd: ctx.cwd, signal, timeoutMs: 5_000 });
 			if (result.timedOut) {
-				return {
-					content: [{ type: "text", text: `sqz expand timed out for ref "${ref}".` }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: `sqz expand timed out for ref "${ref}".` }], isError: true };
 			}
 			if (result.exitCode !== 0) {
 				const errText = result.stderr.trim() || result.stdout.trim() || `sqz expand exited with code ${result.exitCode}`;
-				return {
-					content: [{ type: "text", text: errText }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: errText }], isError: true };
 			}
 
-			const text = result.stdout;
-			const normalizedHash = ref.replace(/^§ref:([0-9a-fA-F]+)(?::L\d+-\d+)?§$/, "$1");
-			if (/^[0-9a-fA-F]+$/.test(normalizedHash)) {
-				epoch.recordRef(normalizedHash);
-			}
-
+			session.recordExpandedRef(ref);
 			return {
-				content: [{ type: "text", text }],
-				details: { ref, bytes: Buffer.byteLength(text, "utf8") },
+				content: [{ type: "text", text: result.stdout }],
+				details: { ref, bytes: Buffer.byteLength(result.stdout, "utf8") },
 			};
 		},
 	});
@@ -198,53 +104,38 @@ export default function sqzOmpExtension(pi: ExtensionAPI, overrides?: Partial<Sq
 			limit: z.number().int().min(1).max(50).optional().describe("Maximum hits to return (default 5)"),
 		}),
 		async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
-			if (!binary.path) {
+			if (!sqz.binary.path) {
 				return {
 					content: [{ type: "text", text: "sqz binary not found. Run /sqz doctor for diagnostics." }],
 					isError: true,
 				};
 			}
-			const query =
-				typeof rawParams === "object" &&
-				rawParams !== null &&
-				"query" in rawParams &&
-				typeof rawParams.query === "string"
-					? rawParams.query.trim()
-					: "";
+			const params = rawParams as { query?: unknown; limit?: unknown } | null;
+			const query = typeof params?.query === "string" ? params.query.trim() : "";
 			if (!query) {
-				return {
-					content: [{ type: "text", text: "Missing required parameter: query." }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: "Missing required parameter: query." }], isError: true };
 			}
-			const rawLimit =
-				typeof rawParams === "object" &&
-				rawParams !== null &&
-				"limit" in rawParams &&
-				typeof rawParams.limit === "number" &&
-				Number.isFinite(rawParams.limit)
-					? Math.min(50, Math.max(1, Math.floor(rawParams.limit)))
+			const limit =
+				typeof params?.limit === "number" && Number.isFinite(params.limit)
+					? Math.min(50, Math.max(1, Math.floor(params.limit)))
 					: 5;
 
-			const result = await recallWithSqz(deps.runner, binary.path, query, rawLimit, ctx.cwd, signal);
+			const result = await sqz.run(["recall", "--limit", String(limit), query], {
+				cwd: ctx.cwd,
+				signal,
+				timeoutMs: 5_000,
+			});
 			if (result.timedOut) {
-				return {
-					content: [{ type: "text", text: `sqz recall timed out for query "${query}".` }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: `sqz recall timed out for query "${query}".` }], isError: true };
 			}
 			if (result.exitCode !== 0) {
 				const errText = result.stderr.trim() || result.stdout.trim() || `sqz recall exited with code ${result.exitCode}`;
-				return {
-					content: [{ type: "text", text: errText }],
-					isError: true,
-				};
+				return { content: [{ type: "text", text: errText }], isError: true };
 			}
 
-			const text = result.stdout.trim() || "(no matches)";
 			return {
-				content: [{ type: "text", text }],
-				details: { query, limit: rawLimit },
+				content: [{ type: "text", text: result.stdout.trim() || "(no matches)" }],
+				details: { query, limit },
 			};
 		},
 	});
@@ -252,82 +143,50 @@ export default function sqzOmpExtension(pi: ExtensionAPI, overrides?: Partial<Sq
 	pi.registerCommand("sqz", {
 		description: "Manage and inspect sqz-omp compression (status | on | off | doctor | stats | gain)",
 		getArgumentCompletions: prefix => {
-			const subcommands = ["status", "on", "off", "doctor", "stats", "gain"];
-			const matches = subcommands
+			const matches = ["status", "on", "off", "doctor", "stats", "gain"]
 				.filter(cmd => cmd.startsWith(prefix.trim().toLowerCase()))
 				.map(cmd => ({ value: cmd, label: cmd }));
 			return matches.length > 0 ? matches : null;
 		},
 		handler: async (rawArgs, ctx) => {
-			const tokens = splitCommandArgs(rawArgs);
-			const subcommand = (tokens[0] ?? "status").toLowerCase();
-			const rest = tokens.slice(1);
+			const [rawSub = "status", ...rest] = splitCommandArgs(rawArgs);
+			const subcommand = rawSub.toLowerCase();
 
-			if (subcommand === "on") {
-				enabled = true;
-				pi.appendEntry<PersistedSessionState>(SESSION_STATE_ENTRY_TYPE, { enabled: true });
+			if (subcommand === "on" || subcommand === "off") {
+				const nextEnabled = subcommand === "on";
+				session.setEnabled(nextEnabled);
+				pi.appendEntry(SESSION_STATE_ENTRY_TYPE, { enabled: nextEnabled });
+				if (!nextEnabled) {
+					ctx.ui.notify("sqz-omp compression disabled for this session.", "info");
+					return;
+				}
 				ctx.ui.notify(
-					binary.path
-						? `sqz-omp enabled for this session (${binary.path}).`
+					sqz.binary.path
+						? `sqz-omp enabled for this session (${sqz.binary.path}).`
 						: "sqz-omp enabled for this session, but sqz binary was not found (/sqz doctor).",
-					binary.path ? "info" : "warning",
+					sqz.binary.path ? "info" : "warning",
 				);
 				return;
 			}
 
-			if (subcommand === "off") {
-				enabled = false;
-				pi.appendEntry<PersistedSessionState>(SESSION_STATE_ENTRY_TYPE, { enabled: false });
-				ctx.ui.notify("sqz-omp compression disabled for this session.", "info");
-				return;
-			}
-
 			if (subcommand === "status") {
-				const counts = epoch.counts();
-				const lines = [
-					`sqz-omp status: ${enabled ? "on" : "off"}`,
-					`binary: ${binary.path ?? "missing"} (source: ${binary.source})`,
-					`settings: mode=${settings.mode}, abbrev=${settings.abbrev}, minBytes=${settings.minBytes}, minLines=${settings.minLines}`,
-					`epoch: ${counts.bodies} bodies, ${counts.refs} refs`,
-				];
-				if (binary.note) lines.push(`note: ${binary.note}`);
-				ctx.ui.notify(lines.join("\n"), binary.path ? "info" : "warning");
+				ctx.ui.notify(formatStatusLines(session).join("\n"), sqz.binary.path ? "info" : "warning");
 				return;
 			}
 
-			if (!binary.path) {
+			if (!sqz.binary.path) {
 				ctx.ui.notify(
-					`sqz binary not found (${binary.note ?? "missing"}). Set SQZ_BIN or omp plugin binaryPath.`,
+					`sqz binary not found (${sqz.binary.note ?? "missing"}). Set SQZ_BIN or omp plugin binaryPath.`,
 					"error",
 				);
 				return;
 			}
 
-			if (subcommand === "doctor") {
-				const result = await doctorWithSqz(deps.runner, binary.path, ctx.cwd);
-				const counts = epoch.counts();
-				const header = [
-					`sqz-omp plugin: enabled=${enabled}, binary=${binary.path} (${binary.source})`,
-					`settings: mode=${settings.mode}, abbrev=${settings.abbrev}, minBytes=${settings.minBytes}, minLines=${settings.minLines}`,
-					`epoch: ${counts.bodies} bodies, ${counts.refs} refs`,
-					"",
-				].join("\n");
+			if (subcommand === "doctor" || subcommand === "stats" || subcommand === "gain") {
+				const result = await sqz.run([subcommand, ...rest], { cwd: ctx.cwd });
 				const cliOut = result.stdout.trim() || result.stderr.trim() || `(exit code ${result.exitCode})`;
-				ctx.ui.notify(`${header}${cliOut}`, result.exitCode === 0 ? "info" : "warning");
-				return;
-			}
-
-			if (subcommand === "stats") {
-				const result = await statsWithSqz(deps.runner, binary.path, ctx.cwd, rest);
-				const cliOut = result.stdout.trim() || result.stderr.trim() || `(exit code ${result.exitCode})`;
-				ctx.ui.notify(cliOut, result.exitCode === 0 ? "info" : "warning");
-				return;
-			}
-
-			if (subcommand === "gain") {
-				const result = await gainWithSqz(deps.runner, binary.path, ctx.cwd, rest);
-				const cliOut = result.stdout.trim() || result.stderr.trim() || `(exit code ${result.exitCode})`;
-				ctx.ui.notify(cliOut, result.exitCode === 0 ? "info" : "warning");
+				const text = subcommand === "doctor" ? `${formatStatusLines(session).join("\n")}\n\n${cliOut}` : cliOut;
+				ctx.ui.notify(text, result.exitCode === 0 ? "info" : "warning");
 				return;
 			}
 

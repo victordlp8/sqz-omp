@@ -11,19 +11,17 @@ import type {
 	RegisteredCommand,
 	ToolDefinition,
 } from "@oh-my-pi/pi-coding-agent";
-import {
-	compressBashToolResult,
-	EpochTracker,
-	evaluateBashToolResult,
-	extractBaseCommand,
-	isSqzCommand,
-	sha256Hex,
-	splitOmpBashFooters,
-} from "../src/bash-compressor.js";
 import sqzOmpExtension from "../src/extension.js";
-import { injectSqzSystemGuide, SQZ_GUIDE_MARKER, SQZ_SYSTEM_GUIDE } from "../src/prompt-guide.js";
-import { DEFAULT_SETTINGS, loadPluginSettings, type SqzOmpSettings } from "../src/settings.js";
-import { resolveSqzBinary, type SqzExecOptions, type SqzExecResult, type SqzRunner } from "../src/sqz-cli.js";
+import {
+	DEFAULT_SETTINGS,
+	extractRefTokens,
+	normalizeRefArg,
+	SqzClient,
+	type SqzExecOptions,
+	type SqzOmpSettings,
+	type SqzRunner,
+} from "../src/sqz-cli.js";
+import { SQZ_GUIDE_MARKER, SqzSession } from "../src/sqz-session.js";
 
 function makeBashEvent(overrides: Partial<BashToolResultEvent> = {}): BashToolResultEvent {
 	return {
@@ -38,325 +36,82 @@ function makeBashEvent(overrides: Partial<BashToolResultEvent> = {}): BashToolRe
 	};
 }
 
-describe("splitOmpBashFooters", () => {
-	test("separates wall time, exit code, and artifact footers", () => {
-		const raw = [
-			"error[E0308]: mismatched types",
-			"  --> src/main.rs:12:5",
-			"",
-			"Wall time: 1.42 seconds",
-			"(output truncated)",
-			"[raw output: artifact://17]",
-			"",
-			"Command exited with code 101",
-		].join("\n");
-
-		const { body, footer } = splitOmpBashFooters(raw);
-		expect(body).toBe("error[E0308]: mismatched types\n  --> src/main.rs:12:5");
-		expect(footer).toBe(
-			[
-				"Wall time: 1.42 seconds",
-				"(output truncated)",
-				"[raw output: artifact://17]",
-				"",
-				"Command exited with code 101",
-			].join("\n"),
-		);
+function makeClient(
+	runner: SqzRunner,
+	settingsOverrides: Partial<SqzOmpSettings> = {},
+	binaryPath: string | null = "/bin/sqz",
+): SqzClient {
+	return new SqzClient({
+		runner,
+		loadSettings: () => ({ ...DEFAULT_SETTINGS, ...settingsOverrides }),
+		resolveBinary: () =>
+			binaryPath ? { path: binaryPath, source: "path" } : { path: null, source: "missing", note: "missing" },
 	});
+}
 
-	test("separates Full output artifact and timeout notices", () => {
-		const raw = "ok line\n\n[Command timed out after 30 seconds]\nFull output: artifact://9";
-		const { body, footer } = splitOmpBashFooters(raw);
-		expect(body).toBe("ok line");
-		expect(footer).toBe("[Command timed out after 30 seconds]\nFull output: artifact://9");
-	});
-
-	test("leaves text without OMP footers untouched", () => {
-		const raw = "hello\nworld\nexit code 0 in log";
-		const { body, footer } = splitOmpBashFooters(raw);
-		expect(body).toBe(raw);
-		expect(footer).toBe("");
-	});
-});
-
-describe("extractBaseCommand and isSqzCommand", () => {
-	test("strips env vars, leading cd, paths, and .exe", () => {
-		expect(extractBaseCommand("RUST_LOG=debug cargo test --workspace")).toBe("cargo");
-		expect(extractBaseCommand('cd "packages/app" && /usr/bin/git.exe status')).toBe("git");
-		expect(extractBaseCommand("C:\\tools\\bun.exe test")).toBe("bun");
-	});
-
-	test("detects direct and piped sqz invocations", () => {
-		expect(isSqzCommand("sqz stats --breakdown")).toBe(true);
-		expect(isSqzCommand("C:/Users/me/.cargo/bin/sqz.exe recall timeout")).toBe(true);
-		expect(isSqzCommand("git log | sqz compress --cmd git")).toBe(true);
-		expect(isSqzCommand("git status")).toBe(false);
-	});
-});
-
-describe("evaluateBashToolResult", () => {
-	test("skips pty, async, named service, sqz commands, already compressed, and short outputs", () => {
-		expect(evaluateBashToolResult(makeBashEvent({ input: { command: "vim", pty: true } }), DEFAULT_SETTINGS).skip).toBe(
-			true,
-		);
-		expect(evaluateBashToolResult(makeBashEvent({ input: { command: "sleep 5", async: true } }), DEFAULT_SETTINGS).skip).toBe(
-			true,
-		);
-		expect(
-			evaluateBashToolResult(makeBashEvent({ input: { command: "npm run dev", name: "dev-srv" } }), DEFAULT_SETTINGS).skip,
-		).toBe(true);
-		expect(evaluateBashToolResult(makeBashEvent({ input: { command: "sqz gain" } }), DEFAULT_SETTINGS).skip).toBe(true);
-		expect(
-			evaluateBashToolResult(
-				makeBashEvent({ content: [{ type: "text", text: "§ref:1234abcd§" }] }),
-				DEFAULT_SETTINGS,
-			).skip,
-		).toBe(true);
-		expect(
-			evaluateBashToolResult(makeBashEvent({ content: [{ type: "text", text: "ok\ndone" }] }), DEFAULT_SETTINGS).skip,
-		).toBe(true);
-	});
-
-	test("allows long or multi-line isError outputs", () => {
-		const evalError = evaluateBashToolResult(makeBashEvent({ isError: true }), DEFAULT_SETTINGS);
-		expect(evalError.skip).toBe(false);
-	});
-});
-
-describe("compressBashToolResult and EpochTracker", () => {
-	test("compresses with --cmd and --no-abbrev, preserves isError, images, and footers", async () => {
-		const calls: Array<{ binary: string; args: string[]; options?: SqzExecOptions }> = [];
-		const runner: SqzRunner = async (binary, args, options) => {
-			calls.push({ binary, args, options });
-			return { stdout: "compressed summary\n", stderr: "[sqz] saved\n", exitCode: 0, timedOut: false };
-		};
-
-		const longBody = Array.from({ length: 20 }, (_, i) => `warning ${i}: repeated text in src/foo.ts`).join("\n");
-		const imgBlock = { type: "image" as const, data: "abc", mimeType: "image/png" };
-		const event = makeBashEvent({
-			input: { command: "FOO=1 cargo test" },
-			content: [{ type: "text", text: `${longBody}\n\nCommand exited with code 101` }, imgBlock],
-			isError: true,
-		});
-
-		const epoch = new EpochTracker();
-		const res = await compressBashToolResult(event, {
-			binaryPath: "/usr/local/bin/sqz",
-			cwd: "/repo",
-			settings: DEFAULT_SETTINGS,
-			epoch,
-			runner,
-		});
-
-		expect(calls).toHaveLength(1);
-		expect(calls[0]!.args).toEqual(["compress", "--cmd", "cargo", "--mode", "auto", "--no-abbrev"]);
-		expect(calls[0]!.options?.stdin).toBe(longBody);
-		expect(res?.isError).toBe(true);
-		expect(res?.content).toEqual([
-			{ type: "text", text: "compressed summary\n\nCommand exited with code 101" },
-			imgBlock,
-		]);
-		expect(epoch.hasBody(sha256Hex(longBody))).toBe(true);
-	});
-
-	test("keeps §ref in same epoch and auto-expands after compaction clears epoch", async () => {
-		const longBody = Array.from({ length: 18 }, (_, i) => `line ${i}: repeated output payload`).join("\n");
-		const inv: string[][] = [];
-		let compressCount = 0;
-
-		const runner: SqzRunner = async (_binary, args) => {
-			inv.push(args);
-			if (args[0] === "compress") {
-				compressCount++;
-				if (compressCount === 1) {
-					return { stdout: "first compressed", stderr: "", exitCode: 0, timedOut: false };
-				}
-				return { stdout: "§ref:183a6c4213be8a79§", stderr: "", exitCode: 0, timedOut: false };
-			}
-			if (args[0] === "expand") {
-				return { stdout: "expanded exact body", stderr: "", exitCode: 0, timedOut: false };
-			}
-			return { stdout: "", stderr: "", exitCode: 1, timedOut: false };
-		};
-
-		const epoch = new EpochTracker();
-		const event = makeBashEvent({ content: [{ type: "text", text: longBody }] });
-		const deps = { binaryPath: "sqz", cwd: "/repo", settings: DEFAULT_SETTINGS, epoch, runner };
-
-		// Run 1: compressed, body recorded in epoch
-		const r1 = await compressBashToolResult(event, deps);
-		expect(r1?.content[0]).toEqual({ type: "text", text: "first compressed" });
-
-		// Run 2 (same epoch): sqz returns §ref -> kept because body was seen in current epoch
-		const r2 = await compressBashToolResult(event, deps);
-		expect(r2?.content[0]).toEqual({ type: "text", text: "§ref:183a6c4213be8a79§" });
-		expect(inv.filter(a => a[0] === "expand")).toHaveLength(0);
-
-		// Compaction clears epoch
-		epoch.clear();
-
-		// Run 3 (new epoch): unseen §ref triggers sqz expand automatically
-		const r3 = await compressBashToolResult(event, deps);
-		expect(r3?.content[0]).toEqual({ type: "text", text: "expanded exact body" });
-		expect(inv.filter(a => a[0] === "expand")).toEqual([["expand", "183a6c4213be8a79"]]);
-
-		// Run 4 (same post-compaction epoch): §ref now valid again
-		const r4 = await compressBashToolResult(event, deps);
-		expect(r4?.content[0]).toEqual({ type: "text", text: "§ref:183a6c4213be8a79§" });
-	});
-
-	test("degrades cleanly when sqz fails or times out", async () => {
-		const runner: SqzRunner = async () => ({ stdout: "", stderr: "boom", exitCode: 2, timedOut: false });
-		const longBody = Array.from({ length: 12 }, (_, i) => `row ${i}`).join("\n");
-		const res = await compressBashToolResult(makeBashEvent({ content: [{ type: "text", text: longBody }] }), {
-			binaryPath: "sqz",
-			cwd: "/repo",
-			settings: DEFAULT_SETTINGS,
-			epoch: new EpochTracker(),
-			runner,
-		});
-		expect(res).toBeUndefined();
-	});
-
-	test("forwards --lossless and --no-cache from leading command env or input.env", async () => {
-		const calls: string[][] = [];
-		const runner: SqzRunner = async (_bin, args) => {
-			calls.push(args);
-			return { stdout: "compressed", stderr: "", exitCode: 0, timedOut: false };
-		};
-		const longBody = Array.from({ length: 12 }, (_, i) => `row ${i}: verbose payload`).join("\n");
-		const deps = {
-			binaryPath: "sqz",
-			cwd: "/repo",
-			settings: DEFAULT_SETTINGS,
-			epoch: new EpochTracker(),
-			runner,
-		};
-
-		await compressBashToolResult(
-			makeBashEvent({
-				input: { command: "cd packages/app && SQZ_LOSSLESS=1 SQZ_NO_DEDUP=1 cargo test" },
-				content: [{ type: "text", text: longBody }],
-			}),
-			deps,
-		);
-		expect(calls[0]).toEqual([
-			"compress",
-			"--cmd",
-			"cargo",
-			"--mode",
-			"auto",
-			"--no-abbrev",
-			"--no-cache",
-			"--lossless",
-		]);
-
-		await compressBashToolResult(
-			makeBashEvent({
-				input: {
-					command: "SQZ_NO_DEDUP=0 env SQZ_LOSSLESS=true git status",
-					env: { SQZ_NO_DEDUP: "1" },
-				},
-				content: [{ type: "text", text: longBody }],
-			}),
-			deps,
-		);
-		expect(calls[1]).toEqual([
-			"compress",
-			"--cmd",
-			"git",
-			"--mode",
-			"auto",
-			"--no-abbrev",
-			"--lossless",
-		]);
-
-		await compressBashToolResult(
-			makeBashEvent({
-				input: {
-					command: "git diff",
-					env: { SQZ_LOSSLESS: "1", SQZ_NO_DEDUP: "true" },
-				},
-				content: [{ type: "text", text: longBody }],
-			}),
-			deps,
-		);
-		expect(calls[2]).toEqual([
-			"compress",
-			"--cmd",
-			"git",
-			"--mode",
-			"auto",
-			"--no-abbrev",
-			"--no-cache",
-			"--lossless",
-		]);
-	});
-});
-
-describe("resolveSqzBinary and loadPluginSettings", () => {
-	test("prefers settings.binaryPath -> SQZ_BIN -> PATH -> standard paths", () => {
+describe("SqzClient", () => {
+	test("resolves binary in priority order: settings -> SQZ_BIN -> PATH -> standard -> missing", () => {
 		const existing = new Set(["/custom/sqz", "/env/sqz", "/usr/bin/sqz", "/home/u/.cargo/bin/sqz"]);
 		const exists = (p: string) => existing.has(p);
 		const which = (cmd: string) => (cmd === "sqz" ? "/usr/bin/sqz" : null);
 
 		expect(
-			resolveSqzBinary({
-				binaryPath: "/custom/sqz",
+			new SqzClient({
+				loadSettings: () => ({ ...DEFAULT_SETTINGS, binaryPath: "/custom/sqz" }),
 				env: { SQZ_BIN: "/env/sqz" },
 				homeDir: "/home/u",
 				platform: "linux",
 				exists,
 				which,
-			}),
+			}).binary,
 		).toEqual({ path: "/custom/sqz", source: "settings" });
 
 		expect(
-			resolveSqzBinary({
-				binaryPath: "",
+			new SqzClient({
+				loadSettings: () => DEFAULT_SETTINGS,
 				env: { SQZ_BIN: "/env/sqz" },
 				homeDir: "/home/u",
 				platform: "linux",
 				exists,
 				which,
-			}),
+			}).binary,
 		).toEqual({ path: "/env/sqz", source: "env" });
 
 		expect(
-			resolveSqzBinary({
-				binaryPath: "",
+			new SqzClient({
+				loadSettings: () => DEFAULT_SETTINGS,
 				env: {},
 				homeDir: "/home/u",
 				platform: "linux",
 				exists,
 				which,
-			}),
+			}).binary,
 		).toEqual({ path: "/usr/bin/sqz", source: "path" });
 
 		expect(
-			resolveSqzBinary({
-				binaryPath: "",
+			new SqzClient({
+				loadSettings: () => DEFAULT_SETTINGS,
 				env: {},
 				homeDir: "/home/u",
 				platform: "linux",
 				exists,
 				which: () => null,
-			}),
+			}).binary,
 		).toEqual({ path: "/home/u/.cargo/bin/sqz", source: "standard" });
 
 		expect(
-			resolveSqzBinary({
-				binaryPath: "",
+			new SqzClient({
+				loadSettings: () => DEFAULT_SETTINGS,
 				env: {},
 				homeDir: "/home/u",
 				platform: "linux",
 				exists: () => false,
 				which: () => null,
-			}).path,
+			}).binary.path,
 		).toBeNull();
 	});
 
-	test("merges global lockfile, project overrides, and env fallbacks", () => {
+	test("merges user lockfile, project overrides, and env fallbacks on refresh", () => {
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sqz-omp-settings-"));
 		try {
 			const homeDir = path.join(tmp, "home");
@@ -366,29 +121,22 @@ describe("resolveSqzBinary and loadPluginSettings", () => {
 
 			fs.writeFileSync(
 				path.join(homeDir, ".omp", "plugins", "omp-plugins.lock.json"),
-				JSON.stringify({
-					plugins: {},
-					settings: {
-						"sqz-omp": { mode: "safe", minBytes: 500 },
-					},
-				}),
+				JSON.stringify({ plugins: {}, settings: { "sqz-omp": { mode: "safe", minBytes: 500 } } }),
 			);
 			fs.writeFileSync(
 				path.join(projectDir, ".omp", "plugin-overrides.json"),
-				JSON.stringify({
-					settings: {
-						"sqz-omp": { minLines: 10 },
-					},
-				}),
+				JSON.stringify({ settings: { "sqz-omp": { minLines: 10 } } }),
 			);
 
-			const loaded = loadPluginSettings({
+			const client = new SqzClient({
 				cwd: projectDir,
 				homeDir,
 				env: { SQZ_BIN: "/env/sqz", SQZ_OMP_ABBREV: "true" },
+				exists: () => false,
+				which: () => null,
 			});
 
-			expect(loaded).toEqual({
+			expect(client.settings).toEqual({
 				binaryPath: "/env/sqz",
 				mode: "safe",
 				abbrev: true,
@@ -399,21 +147,212 @@ describe("resolveSqzBinary and loadPluginSettings", () => {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
+
+	test("normalizes and extracts §ref tokens from a single parser", () => {
+		expect(normalizeRefArg("  §ref:ABCD1234:L10-20§  ")).toBe("ABCD1234");
+		expect(normalizeRefArg("deadbeef")).toBe("deadbeef");
+		expect(extractRefTokens("a §ref:ABCD1234§ b §ref:9988:L1-5§")).toEqual([
+			{ full: "§ref:ABCD1234§", hash: "abcd1234" },
+			{ full: "§ref:9988:L1-5§", hash: "9988" },
+		]);
+	});
 });
 
-describe("injectSqzSystemGuide", () => {
-	test("inserts deterministically before <project-context> without mutating or duplicating", () => {
+describe("SqzSession", () => {
+	test("skips pty, async, named service, sqz commands, already-sqz, and short outputs", async () => {
+		const calls: string[][] = [];
+		const session = new SqzSession(
+			makeClient(async (_bin, args) => {
+				calls.push(args);
+				return { stdout: "compressed", stderr: "", exitCode: 0, timedOut: false };
+			}),
+		);
+
+		const longText = Array.from({ length: 12 }, (_, i) => `row ${i}: verbose line content`).join("\n");
+		const skippedEvents: BashToolResultEvent[] = [
+			makeBashEvent({ input: { command: "vim", pty: true }, content: [{ type: "text", text: longText }] }),
+			makeBashEvent({ input: { command: "sleep 5", async: true }, content: [{ type: "text", text: longText }] }),
+			makeBashEvent({ input: { command: "npm run dev", name: "srv" }, content: [{ type: "text", text: longText }] }),
+			makeBashEvent({ input: { command: "sqz gain" }, content: [{ type: "text", text: longText }] }),
+			makeBashEvent({
+				input: { command: "git log | sqz compress --cmd git" },
+				content: [{ type: "text", text: longText }],
+			}),
+			makeBashEvent({ content: [{ type: "text", text: "§ref:1234abcd§\n" + longText }] }),
+			makeBashEvent({ content: [{ type: "text", text: "ok\ndone" }] }),
+		];
+
+		for (const ev of skippedEvents) {
+			expect(await session.compressToolResult(ev, "/repo")).toBeUndefined();
+		}
+		expect(calls).toHaveLength(0);
+	});
+
+	test("compresses with --cmd and --no-abbrev, preserves OMP footers, isError, and images", async () => {
+		const calls: Array<{ args: string[]; options?: SqzExecOptions }> = [];
+		const session = new SqzSession(
+			makeClient(async (_bin, args, options) => {
+				calls.push({ args, options });
+				return { stdout: "compressed summary\n", stderr: "", exitCode: 0, timedOut: false };
+			}),
+		);
+
+		const longBody = Array.from({ length: 20 }, (_, i) => `warning ${i}: repeated text in src/foo.ts`).join("\n");
+		const footer = [
+			"Wall time: 1.42 seconds",
+			"(output truncated)",
+			"[raw output: artifact://17]",
+			"",
+			"Command exited with code 101",
+		].join("\n");
+		const imgBlock = { type: "image" as const, data: "abc", mimeType: "image/png" };
+
+		const res = await session.compressToolResult(
+			makeBashEvent({
+				input: { command: 'cd "packages/app" && FOO=1 cargo.exe test' },
+				content: [{ type: "text", text: `${longBody}\n\n${footer}` }, imgBlock],
+				details: { wallTimeMs: 1420, meta: { truncation: { artifactId: "17" } } } as never,
+				isError: true,
+			}),
+			"/repo",
+		);
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.args).toEqual(["compress", "--cmd", "cargo", "--mode", "auto", "--no-abbrev"]);
+		expect(calls[0]!.options?.stdin).toBe(longBody);
+		expect(res?.isError).toBe(true);
+		expect(res?.content).toEqual([{ type: "text", text: `compressed summary\n\n${footer}` }, imgBlock]);
+		expect(res?.details).toEqual({
+			wallTimeMs: 1420,
+			meta: {
+				truncation: { artifactId: "17" },
+				minimized: {
+					filter: `sqz -${Math.round(((Buffer.byteLength(longBody, "utf8") - Buffer.byteLength("compressed summary", "utf8")) / Buffer.byteLength(longBody, "utf8")) * 100)}%`,
+					inputBytes: Buffer.byteLength(longBody, "utf8"),
+					outputBytes: Buffer.byteLength("compressed summary", "utf8"),
+					artifactId: "17",
+				},
+			},
+		});
+	});
+
+	test("forwards --lossless and --no-cache from command prefix and input.env", async () => {
+		const calls: string[][] = [];
+		const session = new SqzSession(
+			makeClient(async (_bin, args) => {
+				calls.push(args);
+				return { stdout: "compressed", stderr: "", exitCode: 0, timedOut: false };
+			}),
+		);
+		const longBody = Array.from({ length: 12 }, (_, i) => `row ${i}: repeated log line payload`).join("\n");
+
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "SQZ_LOSSLESS=1 cargo test" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "cd sub && env SQZ_NO_DEDUP=1 git status" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "git diff", env: { SQZ_LOSSLESS: "1", SQZ_NO_DEDUP: "true" } },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+
+		expect(calls).toEqual([
+			["compress", "--cmd", "cargo", "--mode", "auto", "--no-abbrev", "--lossless"],
+			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--no-cache"],
+			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--no-cache", "--lossless"],
+		]);
+	});
+
+	test("keeps §ref in active epoch, returns raw body without spawning expand after resetEpoch, and honors recordExpandedRef", async () => {
+		const calls: string[][] = [];
+		let compressCount = 0;
+		const session = new SqzSession(
+			makeClient(async (_bin, args) => {
+				calls.push(args);
+				compressCount++;
+				return {
+					stdout: compressCount === 1 ? "first compressed" : "§ref:183a6c4213be8a79§",
+					stderr: "",
+					exitCode: 0,
+					timedOut: false,
+				};
+			}),
+		);
+
+		const longBody = Array.from({ length: 18 }, (_, i) => `line ${i}: repeated output payload`).join("\n");
+		const event = makeBashEvent({ content: [{ type: "text", text: longBody }] });
+
+		// Run 1: compressed & recorded in active epoch
+		const r1 = await session.compressToolResult(event, "/repo");
+		expect(r1?.content[0]).toEqual({ type: "text", text: "first compressed" });
+
+		// Run 2 (same epoch): §ref kept
+		const r2 = await session.compressToolResult(event, "/repo");
+		expect(r2?.content[0]).toEqual({ type: "text", text: "§ref:183a6c4213be8a79§" });
+
+		// Compaction clears epoch
+		session.resetEpoch();
+
+		// Run 3 (new epoch): unseen §ref returns undefined (keeps raw body in RAM, zero expand spawn) and seeds epoch
+		const r3 = await session.compressToolResult(event, "/repo");
+		expect(r3).toBeUndefined();
+		expect(calls.some(a => a[0] === "expand")).toBe(false);
+
+		// Run 4 (same post-compaction epoch): §ref now valid again
+		const r4 = await session.compressToolResult(event, "/repo");
+		expect(r4?.content[0]).toEqual({ type: "text", text: "§ref:183a6c4213be8a79§" });
+
+		// After another compaction, manual recordExpandedRef restores §ref validity
+		session.resetEpoch();
+		session.recordExpandedRef("§ref:183a6c4213be8a79§");
+		const r5 = await session.compressToolResult(event, "/repo");
+		expect(r5?.content[0]).toEqual({ type: "text", text: "§ref:183a6c4213be8a79§" });
+	});
+
+	test("degrades cleanly when sqz fails or compressed output is not smaller", async () => {
+		const failing = new SqzSession(
+			makeClient(async () => ({ stdout: "", stderr: "boom", exitCode: 2, timedOut: false })),
+		);
+		const longBody = Array.from({ length: 12 }, (_, i) => `row ${i}`).join("\n");
+		expect(await failing.compressToolResult(makeBashEvent({ content: [{ type: "text", text: longBody }] }), "/repo")).toBeUndefined();
+
+		const larger = new SqzSession(
+			makeClient(async () => ({ stdout: `${longBody}\nextra`, stderr: "", exitCode: 0, timedOut: false })),
+		);
+		expect(await larger.compressToolResult(makeBashEvent({ content: [{ type: "text", text: longBody }] }), "/repo")).toBeUndefined();
+	});
+
+	test("injects system guide deterministically before <project-context> and skips revive/disabled/duplicates", () => {
+		const session = new SqzSession(makeClient(async () => ({ stdout: "", stderr: "", exitCode: 0, timedOut: false })));
 		const base = ["System instructions", "<project-context>\ninfo\n</project-context>"];
-		const updated = injectSqzSystemGuide(base);
+
+		expect(session.prepareSystemPrompt(base, "revive")).toBeUndefined();
+
+		const injected = session.prepareSystemPrompt(base, "prompt");
 		expect(base).toHaveLength(2);
-		expect(updated).toEqual(["System instructions", SQZ_SYSTEM_GUIDE, "<project-context>\ninfo\n</project-context>"]);
-		expect(SQZ_SYSTEM_GUIDE.startsWith(SQZ_GUIDE_MARKER)).toBe(true);
-		expect(injectSqzSystemGuide(updated)).toEqual(updated);
+		expect(injected?.[1]).toContain(SQZ_GUIDE_MARKER);
+		expect(injected?.[2]).toBe("<project-context>\ninfo\n</project-context>");
+		expect(session.prepareSystemPrompt(injected!, "prompt")).toBeUndefined();
+
+		session.setEnabled(false);
+		expect(session.prepareSystemPrompt(base, "prompt")).toBeUndefined();
 	});
 });
 
 describe("sqzOmpExtension integration", () => {
-	test("wires before_agent_start, tool_result, compaction, /sqz toggle persistence, and tools", async () => {
+	test("wires session lifecycle, before_agent_start, tool_result, /sqz toggle persistence, and tools", async () => {
 		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 		const tools = new Map<string, ToolDefinition>();
 		const commands = new Map<string, RegisteredCommand>();
@@ -457,10 +396,9 @@ describe("sqzOmpExtension integration", () => {
 			return { stdout: "ok", stderr: "", exitCode: 0, timedOut: false };
 		};
 
-		const settings: SqzOmpSettings = { ...DEFAULT_SETTINGS, minBytes: 10, minLines: 2 };
 		sqzOmpExtension(mockPi, {
 			runner,
-			loadSettings: () => settings,
+			loadSettings: () => ({ ...DEFAULT_SETTINGS, minBytes: 10, minLines: 2 }),
 			resolveBinary: () => ({ path: "/bin/sqz", source: "path" }),
 		});
 
@@ -481,46 +419,43 @@ describe("sqzOmpExtension integration", () => {
 
 		await handlers.get("session_start")?.[0]?.({ type: "session_start" }, ctx);
 
-		// before_agent_start skips revive, injects on prompt
-		const reviveRes = await handlers.get("before_agent_start")?.[0]?.(
-			{ type: "before_agent_start", prompt: "", systemPrompt: ["base", "<project-context/>"], reason: "revive" },
-			ctx,
-		);
-		expect(reviveRes).toBeUndefined();
+		expect(
+			await handlers.get("before_agent_start")?.[0]?.(
+				{ type: "before_agent_start", prompt: "", systemPrompt: ["base", "<project-context/>"], reason: "revive" },
+				ctx,
+			),
+		).toBeUndefined();
 
 		const promptEvent: BeforeAgentStartEvent = {
 			type: "before_agent_start",
 			prompt: "hi",
 			systemPrompt: ["base", "<project-context/>"],
 		};
-		const promptRes = await handlers.get("before_agent_start")?.[0]?.(promptEvent, ctx);
+		const promptRes = (await handlers.get("before_agent_start")?.[0]?.(promptEvent, ctx)) as {
+			systemPrompt: string[];
+		};
 		expect(promptRes.systemPrompt[1]).toContain(SQZ_GUIDE_MARKER);
 
-		// /sqz off disables prompt injection and bash compression, persisted via appendEntry
 		const sqzCmd = commands.get("sqz")!;
 		await sqzCmd.handler("off", ctx as ExtensionCommandContext);
 		expect(appended).toEqual([{ type: "sqz-omp-state", data: { enabled: false } }]);
+		expect(await handlers.get("before_agent_start")?.[0]?.(promptEvent, ctx)).toBeUndefined();
+		expect(
+			await handlers.get("tool_result")?.[0]?.(
+				makeBashEvent({ content: [{ type: "text", text: "a very long output line\n".repeat(10) }] }),
+				ctx,
+			),
+		).toBeUndefined();
 
-		const disabledPromptRes = await handlers.get("before_agent_start")?.[0]?.(promptEvent, ctx);
-		expect(disabledPromptRes).toBeUndefined();
-
-		const skippedBash = await handlers.get("tool_result")?.[0]?.(
-			makeBashEvent({ content: [{ type: "text", text: "a very long output line\n".repeat(10) }] }),
-			ctx,
-		);
-		expect(skippedBash).toBeUndefined();
-
-		// /sqz on re-enables and persists
 		await sqzCmd.handler("on", ctx as ExtensionCommandContext);
 		expect(appended[1]).toEqual({ type: "sqz-omp-state", data: { enabled: true } });
 
-		const activeBash = await handlers.get("tool_result")?.[0]?.(
+		const activeBash = (await handlers.get("tool_result")?.[0]?.(
 			makeBashEvent({ content: [{ type: "text", text: "a very long output line\n".repeat(10) }] }),
 			ctx,
-		);
-		expect(activeBash?.content[0]).toEqual({ type: "text", text: "short summary" });
+		)) as { content: Array<{ type: string; text: string }> };
+		expect(activeBash.content[0]).toEqual({ type: "text", text: "short summary" });
 
-		// Tool execution
 		const expandRes = await tools.get("sqz_expand")!.execute("1", { ref: "§ref:abcd1234§" } as never, undefined, undefined, ctx);
 		expect(expandRes.content[0]).toEqual({ type: "text", text: "full expanded" });
 
