@@ -1,0 +1,82 @@
+{
+  "name": "sqz-omp",
+  "version": "0.1.0",
+  "description": "Transparent sqz context compression, §ref dedup tracking, and recovery tools for OMP.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/extension.d.ts",
+      "import": "./dist/extension.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "prepare": "bun run build"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "^18.3.0",
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.7.2"
+  },
+  "peerDependencies": {
+    "@oh-my-pi/pi-coding-agent": "^18.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@oh-my-pi/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "omp": {
+    "version": "0.1.0",
+    "description": "Transparent sqz bash output compression, recovery tools, and compaction epoch tracking",
+    "extensions": [
+      "dist/extension.js"
+    ],
+    "settings": {
+      "binaryPath": {
+        "type": "string",
+        "default": "",
+        "description": "Explicit path to the sqz binary (falls back to SQZ_BIN, PATH, and standard cargo/local bin locations)",
+        "env": "SQZ_BIN"
+      },
+      "mode": {
+        "type": "enum",
+        "values": [
+          "auto",
+          "safe",
+          "default",
+          "aggressive"
+        ],
+        "default": "auto",
+        "description": "Compression mode passed to sqz compress --mode",
+        "env": "SQZ_OMP_MODE"
+      },
+      "abbrev": {
+        "type": "boolean",
+        "default": false,
+        "description": "Allow n-gram phrase abbreviation («A1»); keep false to preserve paths, SHAs, and hashlines",
+        "env": "SQZ_OMP_ABBREV"
+      },
+      "minBytes": {
+        "type": "number",
+        "default": 300,
+        "min": 0,
+        "description": "Minimum UTF-8 byte length before compressing bash output",
+        "env": "SQZ_OMP_MIN_BYTES"
+      },
+      "minLines": {
+        "type": "number",
+        "default": 6,
+        "min": 1,
+        "description": "Minimum line count before compressing bash output",
+        "env": "SQZ_OMP_MIN_LINES"
+      }
+    }
+  }
+}
