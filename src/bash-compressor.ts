@@ -88,7 +88,7 @@ function splitLeadingCd(command: string): string {
 	return match?.[1] ? match[1] : trimmed;
 }
 
-function tokenizeLeadingCommand(command: string): string[] {
+function tokenizeLeadingCommand(command: string, maxTokens = 12): string[] {
 	const tokens: string[] = [];
 	let current = "";
 	let quote: "'" | '"' | null = null;
@@ -115,7 +115,7 @@ function tokenizeLeadingCommand(command: string): string[] {
 			if (current) {
 				tokens.push(current);
 				current = "";
-				if (tokens.length >= 6) break;
+				if (tokens.length >= maxTokens) break;
 			}
 			continue;
 		}
@@ -132,8 +132,10 @@ export function extractBaseCommand(command: string): string {
 	const withoutCd = splitLeadingCd(command);
 	const tokens = tokenizeLeadingCommand(withoutCd);
 
-	for (const token of tokens) {
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
+		if (token === "env" && i + 1 < tokens.length) continue;
 		const normalizedPath = token.replace(/\\/g, "/");
 		const base = normalizedPath.split("/").pop() ?? "";
 		const withoutExt = base.replace(/\.(exe|cmd|bat|ps1)$/i, "");
@@ -142,6 +144,60 @@ export function extractBaseCommand(command: string): string {
 	}
 
 	return "bash";
+}
+
+function parseEnvFlag(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") return value;
+	if (typeof value === "number") return value !== 0;
+	if (typeof value !== "string") return undefined;
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on") return true;
+	if (normalized === "0" || normalized === "false" || normalized === "no" || normalized === "off") return false;
+	return undefined;
+}
+
+export interface SqzEnvOverrides {
+	lossless: boolean;
+	noCache: boolean;
+}
+
+/**
+ * Extract `SQZ_LOSSLESS` and `SQZ_NO_DEDUP` overrides from `bash` `input.env`
+ * and leading inline command assignments (including after `cd ... &&` or `env`).
+ */
+export function extractSqzEnvOverrides(command: string, rawEnv: unknown): SqzEnvOverrides {
+	let lossless: boolean | undefined;
+	let noCache: boolean | undefined;
+
+	if (typeof rawEnv === "object" && rawEnv !== null && !Array.isArray(rawEnv)) {
+		const envObj = rawEnv as Record<string, unknown>;
+		lossless = parseEnvFlag(envObj.SQZ_LOSSLESS);
+		noCache = parseEnvFlag(envObj.SQZ_NO_DEDUP);
+	}
+
+	const withoutCd = splitLeadingCd(command);
+	const tokens = tokenizeLeadingCommand(withoutCd, 16);
+	for (const token of tokens) {
+		if (token === "env") continue;
+		const eqIdx = token.indexOf("=");
+		if (eqIdx <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(token.slice(0, eqIdx))) {
+			break;
+		}
+		const key = token.slice(0, eqIdx);
+		const val = token.slice(eqIdx + 1);
+		if (key === "SQZ_LOSSLESS") {
+			const parsed = parseEnvFlag(val);
+			if (parsed !== undefined) lossless = parsed;
+		} else if (key === "SQZ_NO_DEDUP") {
+			const parsed = parseEnvFlag(val);
+			if (parsed !== undefined) noCache = parsed;
+		}
+	}
+
+	return {
+		lossless: lossless ?? false,
+		noCache: noCache ?? false,
+	};
 }
 
 /**
@@ -308,6 +364,7 @@ export async function compressBashToolResult(
 
 	const { body, footer, command, otherBlocks } = evaluation;
 	const baseCmd = extractBaseCommand(command);
+	const envOverrides = extractSqzEnvOverrides(command, event.input.env);
 	const bodyHash = sha256Hex(body);
 
 	let compressedResult;
@@ -317,6 +374,8 @@ export async function compressBashToolResult(
 			mode: deps.settings.mode,
 			abbrev: deps.settings.abbrev,
 			cwd: deps.cwd,
+			lossless: envOverrides.lossless,
+			noCache: envOverrides.noCache,
 		});
 	} catch {
 		return undefined;

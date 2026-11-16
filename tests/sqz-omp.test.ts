@@ -217,6 +217,81 @@ describe("compressBashToolResult and EpochTracker", () => {
 		});
 		expect(res).toBeUndefined();
 	});
+
+	test("forwards --lossless and --no-cache from leading command env or input.env", async () => {
+		const calls: string[][] = [];
+		const runner: SqzRunner = async (_bin, args) => {
+			calls.push(args);
+			return { stdout: "compressed", stderr: "", exitCode: 0, timedOut: false };
+		};
+		const longBody = Array.from({ length: 12 }, (_, i) => `row ${i}: verbose payload`).join("\n");
+		const deps = {
+			binaryPath: "sqz",
+			cwd: "/repo",
+			settings: DEFAULT_SETTINGS,
+			epoch: new EpochTracker(),
+			runner,
+		};
+
+		await compressBashToolResult(
+			makeBashEvent({
+				input: { command: "cd packages/app && SQZ_LOSSLESS=1 SQZ_NO_DEDUP=1 cargo test" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			deps,
+		);
+		expect(calls[0]).toEqual([
+			"compress",
+			"--cmd",
+			"cargo",
+			"--mode",
+			"auto",
+			"--no-abbrev",
+			"--no-cache",
+			"--lossless",
+		]);
+
+		await compressBashToolResult(
+			makeBashEvent({
+				input: {
+					command: "SQZ_NO_DEDUP=0 env SQZ_LOSSLESS=true git status",
+					env: { SQZ_NO_DEDUP: "1" },
+				},
+				content: [{ type: "text", text: longBody }],
+			}),
+			deps,
+		);
+		expect(calls[1]).toEqual([
+			"compress",
+			"--cmd",
+			"git",
+			"--mode",
+			"auto",
+			"--no-abbrev",
+			"--lossless",
+		]);
+
+		await compressBashToolResult(
+			makeBashEvent({
+				input: {
+					command: "git diff",
+					env: { SQZ_LOSSLESS: "1", SQZ_NO_DEDUP: "true" },
+				},
+				content: [{ type: "text", text: longBody }],
+			}),
+			deps,
+		);
+		expect(calls[2]).toEqual([
+			"compress",
+			"--cmd",
+			"git",
+			"--mode",
+			"auto",
+			"--no-abbrev",
+			"--no-cache",
+			"--lossless",
+		]);
+	});
 });
 
 describe("resolveSqzBinary and loadPluginSettings", () => {
