@@ -14,7 +14,7 @@ export const SQZ_GUIDE_MARKER = "## sqz Output Compression";
 export const SQZ_SYSTEM_GUIDE = `${SQZ_GUIDE_MARKER}
 
 \`bash\` tool outputs are automatically compressed and deduplicated by \`sqz\` (\`--no-abbrev\`), preserving file paths, SHAs, stack traces, credentials, and exit/artifact footers.
-- When repeated output is replaced by a \`§ref:HASH§\` token, call \`sqz_expand\` with that ref or hash prefix to recover the exact original bytes.
+- When \`[raw output: artifact://N]\` or \`Full output: artifact://N\` appears, use \`read artifact://N\` (with \`:N-M\`) for the untruncated stream; when \`§ref:HASH§\` or \`[full output: sqz expand HASH]\` appears, call \`sqz_expand\` with that ref or hash prefix.
 - When searching for command output dropped by compaction or earlier in the session, call \`sqz_recall\` with keywords, then \`sqz_expand\` on the matching ref.
 - Prefix a \`bash\` command with \`SQZ_LOSSLESS=1\` when every raw field/line is required verbatim, or \`SQZ_NO_DEDUP=1\` to bypass \`§ref:\` deduplication.`;
 
@@ -126,20 +126,65 @@ function tokenizeLeadingCommand(command: string, maxTokens = 12): string[] {
 	if (current) tokens.push(current);
 	return tokens;
 }
+function splitShellSegments(command: string): string[] {
+	const segments: string[] = [];
+	let current = "";
+	let quote: "'" | '"' | null = null;
 
-function extractBaseCommand(command: string): string {
-	const tokens = tokenizeLeadingCommand(splitLeadingCd(command));
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		if (quote) {
+			current += ch;
+			if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+				current += command[++i];
+				continue;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		const next = command[i + 1];
+		if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+			if (current.trim()) segments.push(current.trim());
+			current = "";
+			i++;
+			continue;
+		}
+		if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") {
+			if (current.trim()) segments.push(current.trim());
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	if (current.trim()) segments.push(current.trim());
+	return segments;
+}
+
+function extractSegmentCommand(segment: string): { base: string; args: string[] } {
+	const tokens = tokenizeLeadingCommand(segment, 32);
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) continue;
 		if (token === "env" && i + 1 < tokens.length) continue;
 		const base = token.replace(/\\/g, "/").split("/").pop() ?? "";
 		const sanitized = base.replace(/\.(exe|cmd|bat|ps1)$/i, "").replace(/[^A-Za-z0-9_.-]/g, "");
-		return sanitized || "bash";
+		return { base: sanitized || "bash", args: tokens.slice(i + 1) };
 	}
-	return "bash";
+	return { base: "bash", args: [] };
 }
 
+function extractBaseCommand(command: string): string {
+	return extractSegmentCommand(splitLeadingCd(command)).base;
+}
 function parseEnvFlag(value: unknown): boolean | undefined {
 	if (typeof value === "boolean") return value;
 	if (typeof value === "number") return value !== 0;
@@ -150,7 +195,10 @@ function parseEnvFlag(value: unknown): boolean | undefined {
 	return undefined;
 }
 
-function extractSqzEnvOverrides(command: string, rawEnv: unknown): { lossless: boolean; noCache: boolean } {
+function extractSqzEnvOverrides(
+	command: string,
+	rawEnv: unknown,
+): { lossless: boolean | undefined; noCache: boolean | undefined } {
 	let lossless: boolean | undefined;
 	let noCache: boolean | undefined;
 
@@ -172,18 +220,40 @@ function extractSqzEnvOverrides(command: string, rawEnv: unknown): { lossless: b
 		else if (key === "SQZ_NO_DEDUP") noCache = parsed;
 	}
 
-	return { lossless: lossless ?? false, noCache: noCache ?? false };
+	return { lossless, noCache };
+}
+
+const GIT_LOSSLESS_FLAGS: Record<string, true> = {
+	"--stat": true,
+	"--numstat": true,
+	"--shortstat": true,
+	"--dirstat": true,
+	"--name-status": true,
+	"--name-only": true,
+	"--summary": true,
+};
+
+function needsGitLossless(command: string): boolean {
+	for (const segment of splitShellSegments(command)) {
+		const { base, args } = extractSegmentCommand(segment);
+		if (base.toLowerCase() !== "git") continue;
+		for (const arg of args) {
+			if (arg === "--") break;
+			if (Object.hasOwn(GIT_LOSSLESS_FLAGS, arg) || arg.startsWith("--stat=") || arg.startsWith("--dirstat=")) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 function isSqzCommand(command: string): boolean {
-	const base = extractBaseCommand(command).toLowerCase();
-	if (base === "sqz" || base === "sqz-mcp") return true;
-	if (/(?:^|[|;&\s])(?:["']?[^"'\s|;&]*[/\\])?sqz(?:\.exe)?\s+(?:compress|expand|recall|doctor|stats|gain)\b/i.test(command)) {
-		return true;
+	for (const segment of splitShellSegments(command)) {
+		const base = extractSegmentCommand(segment).base.toLowerCase();
+		if (base === "sqz" || base === "sqz-mcp") return true;
 	}
-	return /\|\s*(?:["']?[^"'\s|;&]*[/\\])?sqz(?:\.exe)?(?:\s|$)/i.test(command);
+	return false;
 }
-
 function sha256Hex(text: string): string {
 	const hasher = new Bun.CryptoHasher("sha256");
 	hasher.update(text);
@@ -311,8 +381,8 @@ export class SqzSession {
 			compressedResult = await this.#sqz.compress(body, {
 				cmd: extractBaseCommand(command),
 				cwd,
-				lossless: envOverrides.lossless,
-				noCache: envOverrides.noCache,
+				lossless: envOverrides.lossless ?? needsGitLossless(command),
+				noCache: envOverrides.noCache ?? false,
 			});
 		} catch {
 			return undefined;

@@ -186,6 +186,20 @@ describe("SqzSession", () => {
 			expect(await session.compressToolResult(ev, "/repo")).toBeUndefined();
 		}
 		expect(calls).toHaveLength(0);
+
+		// Quoted mentions of `sqz` must NOT trigger isSqzCommand false positives.
+		const nonSqzQuoted = [
+			'echo "see | sqz in docs"',
+			"git log --grep='run sqz stats' -n 5",
+			'bun -e \'console.log("run sqz doctor")\'',
+		];
+		for (const cmd of nonSqzQuoted) {
+			await session.compressToolResult(
+				makeBashEvent({ input: { command: cmd }, content: [{ type: "text", text: longText }] }),
+				"/repo",
+			);
+		}
+		expect(calls).toHaveLength(3);
 	});
 
 	test("compresses with --cmd and --no-abbrev, preserves OMP footers, isError, and images", async () => {
@@ -268,10 +282,35 @@ describe("SqzSession", () => {
 			"/repo",
 		);
 
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "git log -n 6 --stat" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "cd sub && git show --name-only HEAD" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+		await session.compressToolResult(
+			makeBashEvent({
+				input: { command: "SQZ_LOSSLESS=0 git diff --numstat" },
+				content: [{ type: "text", text: longBody }],
+			}),
+			"/repo",
+		);
+
 		expect(calls).toEqual([
 			["compress", "--cmd", "cargo", "--mode", "auto", "--no-abbrev", "--lossless"],
 			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--no-cache"],
 			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--no-cache", "--lossless"],
+			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--lossless"],
+			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev", "--lossless"],
+			["compress", "--cmd", "git", "--mode", "auto", "--no-abbrev"],
 		]);
 	});
 
@@ -343,6 +382,8 @@ describe("SqzSession", () => {
 		const injected = session.prepareSystemPrompt(base, "prompt");
 		expect(base).toHaveLength(2);
 		expect(injected?.[1]).toContain(SQZ_GUIDE_MARKER);
+		expect(injected?.[1]).toContain("read artifact://N");
+		expect(injected?.[1]).toContain("sqz_expand");
 		expect(injected?.[2]).toBe("<project-context>\ninfo\n</project-context>");
 		expect(session.prepareSystemPrompt(injected!, "prompt")).toBeUndefined();
 
