@@ -12,6 +12,7 @@ import type {
 	ToolDefinition,
 } from "@oh-my-pi/pi-coding-agent";
 import sqzOmpExtension from "../src/extension.js";
+import { resolveTargetVersion } from "../scripts/release.js";
 import {
 	DEFAULT_SETTINGS,
 	extractRefTokens,
@@ -506,5 +507,16 @@ describe("sqzOmpExtension integration", () => {
 		await sqzCmd.handler("doctor", ctx as ExtensionCommandContext);
 		expect(notifications.at(-1)?.msg).toContain("healthy");
 		expect(runnerCalls.some(args => args[0] === "doctor")).toBe(true);
+	});
+});
+
+describe("release script", () => {
+	test("resolves current, bumped, v-prefixed, and rejects invalid versions", () => {
+		expect(resolveTargetVersion("0.1.0", "")).toBe("0.1.0");
+		expect(resolveTargetVersion("0.1.0", "patch")).toBe("0.1.1");
+		expect(resolveTargetVersion("0.1.0", "minor")).toBe("0.2.0");
+		expect(resolveTargetVersion("0.1.0", "major")).toBe("1.0.0");
+		expect(resolveTargetVersion("0.1.0", "v0.2.3-rc.1")).toBe("0.2.3-rc.1");
+		expect(() => resolveTargetVersion("0.1.0", "not-semver")).toThrow(/Invalid version argument/);
 	});
 });
