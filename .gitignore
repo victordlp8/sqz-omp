@@ -3,3 +3,6 @@ dist/
 *.tsbuildinfo
 .scratch/*
 !.scratch/.gitkeep
+*.tgz
+.release/
+.codegraph/
